@@ -127,7 +127,7 @@ class LemonSliceParams(DailyParams):
         audio_output: How the bot's audio reaches the avatar. ``"track"`` (default) publishes
             it as a real-time audio track in the Daily room. ``"websocket"`` sends it to
             LemonSlice over a WebSocket as soon as it is generated, with an explicit end
-            of each response. Requires ``daily_room_url`` and ``daily_token``.
+            of each response. If you pass ``daily_room_url``, pass ``daily_token`` too.
     """
 
     audio_in_enabled: bool = True
@@ -193,10 +193,12 @@ class LemonSliceTransportClient:
 
     async def _initialize(self) -> str:
         """Initialize the conversation and return the room URL."""
-        if self.websocket_audio and not (
-            self._session_request.daily_room_url and self._session_request.daily_token
+        if (
+            self.websocket_audio
+            and self._session_request.daily_room_url
+            and not self._session_request.daily_token
         ):
-            raise ValueError("audio_output='websocket' needs daily_room_url and daily_token")
+            raise ValueError("audio_output='websocket' needs daily_token with daily_room_url")
         connection_properties = dict(self._session_request.lemonslice_properties or {})
         extra_properties = self._session_request.model_extra
         response = await self._api.create_session(
@@ -218,7 +220,7 @@ class LemonSliceTransportClient:
         self._control_url = response["control_url"]
         if self.websocket_audio:
             self._websocket_address = response["websocket_address"]
-            return self._session_request.daily_room_url
+            return response.get("room_url") or self._session_request.daily_room_url
         return response["room_url"]
 
     @acquires("client")
