@@ -10,9 +10,13 @@ This module adds LemonSlice avatars to Daily rooms, enabling
 real-time voice conversations with synchronized avatars.
 """
 
+import asyncio
+import base64
+import json
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
 import aiohttp
 from daily.daily import AudioData
@@ -32,6 +36,7 @@ from pipecat.frames.frames import (
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
     StartFrame,
+    TTSStoppedFrame,
 )
 from pipecat.pipeline.capabilities import BotCapabilities
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
@@ -119,11 +124,16 @@ class LemonSliceParams(DailyParams):
         audio_in_enabled: Whether to enable audio input from participants.
         audio_out_enabled: Whether to enable audio output to participants.
         microphone_out_enabled: Whether to enable microphone output track.
+        audio_output: How the bot's audio reaches the avatar. ``"track"`` (default) publishes
+            it as a real-time audio track in the Daily room. ``"websocket"`` sends it to
+            LemonSlice over a WebSocket as soon as it is generated, with an explicit end
+            of each response. Requires ``daily_room_url`` and ``daily_token``.
     """
 
     audio_in_enabled: bool = True
     audio_out_enabled: bool = True
     microphone_out_enabled: bool = False
+    audio_output: Literal["track", "websocket"] = "track"
 
 
 class LemonSliceTransportClient:
@@ -166,14 +176,27 @@ class LemonSliceTransportClient:
                 "agent_image_url, or agent_image"
             )
         self._session_request = session_request
+        self._http_session = session
         self._session_id: str | None = None
         self._control_url: str | None = None
+        self._websocket_address: str | None = None
+        self._websocket: aiohttp.ClientWebSocketResponse | None = None
+        self._websocket_send_lock = asyncio.Lock()
         self._daily_transport_client: DailyTransportClient | None = None
         self._callbacks = callbacks
         self._params = params
 
+    @property
+    def websocket_audio(self) -> bool:
+        """Whether the bot's audio goes to LemonSlice over a WebSocket."""
+        return self._params.audio_output == "websocket"
+
     async def _initialize(self) -> str:
         """Initialize the conversation and return the room URL."""
+        if self.websocket_audio and not (
+            self._session_request.daily_room_url and self._session_request.daily_token
+        ):
+            raise ValueError("audio_output='websocket' needs daily_room_url and daily_token")
         connection_properties = dict(self._session_request.lemonslice_properties or {})
         extra_properties = self._session_request.model_extra
         response = await self._api.create_session(
@@ -189,9 +212,13 @@ class LemonSliceTransportClient:
             connection_properties=connection_properties if connection_properties else None,
             extra_properties=extra_properties if extra_properties else None,
             api_url=self._session_request.api_url,
+            transport_type="websocket-daily" if self.websocket_audio else "daily",
         )
         self._session_id = response["session_id"]
         self._control_url = response["control_url"]
+        if self.websocket_audio:
+            self._websocket_address = response["websocket_address"]
+            return self._session_request.daily_room_url
         return response["room_url"]
 
     @acquires("client")
@@ -203,6 +230,10 @@ class LemonSliceTransportClient:
         """
         try:
             room_url = await self._initialize()
+            if self._websocket_address:
+                self._websocket = await self._http_session.ws_connect(
+                    self._websocket_address, heartbeat=15
+                )
             daily_callbacks = DailyCallbacks(
                 on_active_speaker_changed=partial(
                     self._on_handle_callback, "on_active_speaker_changed"
@@ -267,10 +298,17 @@ class LemonSliceTransportClient:
 
         Idempotent: safe to call from stop(), cleanup(), and the setup error path.
         """
-        if self._session_id and self._control_url:
-            await self._api.end_session(self._session_id, self._control_url)
+        session_id, control_url = self._session_id, self._control_url
         self._session_id = None
         self._control_url = None
+        websocket, self._websocket = self._websocket, None
+        if websocket is not None:
+            terminated = await self._send_websocket_message({"command": "terminate"}, websocket)
+            await websocket.close()
+            if terminated:
+                return
+        if session_id and control_url:
+            await self._api.end_session(session_id, control_url)
 
     async def _on_joined(self, data):
         """Handle joined event."""
@@ -398,9 +436,65 @@ class LemonSliceTransportClient:
 
         return self._daily_transport_client.in_sample_rate
 
+    async def _send_websocket_message(
+        self, message: dict, websocket: aiohttp.ClientWebSocketResponse | None = None
+    ) -> bool:
+        """Send a JSON command over the LemonSlice WebSocket.
+
+        Returns:
+            True if the message was sent, False if there is no open WebSocket or sending failed.
+        """
+        websocket = websocket or self._websocket
+        if websocket is None or websocket.closed:
+            return False
+        try:
+            async with self._websocket_send_lock:
+                await websocket.send_str(json.dumps(message))
+            return True
+        except Exception as e:
+            logger.warning(f"Failed to send {message['command']} to LemonSlice: {e}")
+            return False
+
+    async def send_websocket_audio(self, audio: bytes, sample_rate: int) -> None:
+        """Send a chunk of mono PCM16 audio over the LemonSlice WebSocket."""
+        await self._send_websocket_message(
+            {
+                "command": "audio",
+                "audio": base64.b64encode(audio).decode("ascii"),
+                "sampleRate": sample_rate,
+                "encoding": "PCM16",
+            }
+        )
+
+    async def send_websocket_audio_end(self) -> None:
+        """Mark the end of the current response's audio."""
+        await self._send_websocket_message({"command": "audio_end"})
+
+    async def receive_websocket_messages(
+        self, on_playback_finished: Callable[[float, bool], Awaitable[None]]
+    ) -> None:
+        """Read events from the LemonSlice WebSocket until it closes."""
+        websocket = self._websocket
+        if websocket is None:
+            return
+        async for message in websocket:
+            if message.type != aiohttp.WSMsgType.TEXT:
+                continue
+            try:
+                data = json.loads(message.data)
+            except json.JSONDecodeError:
+                continue
+            if data.get("command") == "playback_finished":
+                await on_playback_finished(
+                    float(data.get("playback_position", 0.0)), bool(data.get("interrupted"))
+                )
+
     async def send_interrupt_message(self) -> None:
         """Send an interrupt message to the LemonSlice session."""
         logger.debug("Sending interrupt message")
+        if self.websocket_audio:
+            await self._send_websocket_message({"command": "interrupt"})
+            return
         transport_frame = OutputTransportMessageUrgentFrame(
             message={
                 "event": "interrupt",
@@ -600,6 +694,14 @@ class LemonSliceOutputTransport(BaseOutputTransport):
         # This is the custom track destination expected by LemonSlice
         self._transport_destination: str | None = "stream"
 
+        # Set while a response's audio has been sent over the WebSocket without its audio_end.
+        self._websocket_response_open = False
+        # Responses sent over the WebSocket whose playback_finished hasn't arrived yet.
+        self._websocket_responses_playing = 0
+        # When this transport's simulated playback of the audio written so far ends.
+        self._playback_clock = 0.0
+        self._websocket_receive_task: asyncio.Task | None = None
+
     @property
     def capabilities(self) -> BotCapabilities:
         """The media this transport sends to the user.
@@ -636,7 +738,12 @@ class LemonSliceOutputTransport(BaseOutputTransport):
 
         await self._client.start(frame)
 
-        if self._transport_destination:
+        if self._client.websocket_audio:
+            self._websocket_receive_task = self.create_task(
+                self._client.receive_websocket_messages(self._on_playback_finished),
+                "lemonslice-websocket-receive",
+            )
+        elif self._transport_destination:
             await self._client.register_audio_destination(self._transport_destination)
 
         await self.set_transport_ready(frame)
@@ -648,6 +755,7 @@ class LemonSliceOutputTransport(BaseOutputTransport):
             frame: The end frame signaling transport shutdown.
         """
         await super().stop(frame)
+        await self._stop_websocket_receive()
         await self._client.stop()
 
     async def cancel(self, frame: CancelFrame):
@@ -657,7 +765,19 @@ class LemonSliceOutputTransport(BaseOutputTransport):
             frame: The cancel frame signaling immediate cancellation.
         """
         await super().cancel(frame)
+        await self._stop_websocket_receive()
         await self._client.stop()
+
+    async def _stop_websocket_receive(self):
+        if self._websocket_receive_task:
+            await self.cancel_task(self._websocket_receive_task)
+            self._websocket_receive_task = None
+
+    async def _on_playback_finished(self, playback_position: float, interrupted: bool):
+        self._websocket_responses_playing = max(0, self._websocket_responses_playing - 1)
+        logger.debug(
+            f"LemonSlice playback finished at {playback_position:.2f}s (interrupted={interrupted})"
+        )
 
     async def send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
@@ -679,7 +799,7 @@ class LemonSliceOutputTransport(BaseOutputTransport):
         """
         # The BotStartedSpeakingFrame and BotStoppedSpeakingFrame are created inside BaseOutputTransport
         # This is a workaround, so we can more reliably be aware when the bot has started or stopped speaking
-        if direction == FrameDirection.DOWNSTREAM:
+        if direction == FrameDirection.DOWNSTREAM and not self._client.websocket_audio:
             if isinstance(frame, BotStartedSpeakingFrame):
                 await self._handle_response_started()
             if isinstance(frame, BotStoppedSpeakingFrame):
@@ -693,8 +813,27 @@ class LemonSliceOutputTransport(BaseOutputTransport):
             frame: The frame to process.
             direction: The direction of frame flow in the pipeline.
         """
+        if self._client.websocket_audio and direction == FrameDirection.DOWNSTREAM:
+            # Send audio as soon as it arrives. The base class still plays it out against a
+            # simulated clock (see write_audio_frame), which drives the bot speaking events.
+            if isinstance(frame, OutputAudioRawFrame):
+                if not self._websocket_response_open:
+                    self._websocket_response_open = True
+                    self._websocket_responses_playing += 1
+                await self._client.send_websocket_audio(frame.audio, frame.sample_rate)
+            elif isinstance(frame, TTSStoppedFrame) and self._websocket_response_open:
+                await self._client.send_websocket_audio_end()
+                self._websocket_response_open = False
         await super().process_frame(frame, direction)
         if isinstance(frame, InterruptionFrame):
+            if self._client.websocket_audio:
+                # The avatar may still be playing after this transport's own playback clock
+                # has run out, so interrupt until LemonSlice reports the playback finished.
+                playing = self._websocket_responses_playing > 0
+                self._websocket_response_open = False
+                self._websocket_responses_playing = 0
+                if not playing:
+                    return
             await self._handle_interruptions()
 
     async def _handle_interruptions(self):
@@ -718,6 +857,14 @@ class LemonSliceOutputTransport(BaseOutputTransport):
         Returns:
             True if the audio frame was written successfully, False otherwise.
         """
+        if self._client.websocket_audio:
+            # The audio already went out in process_frame; wait as long as it takes to play.
+            duration = len(frame.audio) / (frame.sample_rate * frame.num_channels * 2)
+            now = time.monotonic()
+            self._playback_clock = max(self._playback_clock, now) + duration
+            await asyncio.sleep(self._playback_clock - now - duration)
+            return True
+
         # This is the custom track destination expected by LemonSlice
         frame.transport_destination = self._transport_destination
         return await self._client.write_audio_frame(frame)

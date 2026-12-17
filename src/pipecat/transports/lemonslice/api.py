@@ -53,6 +53,7 @@ class LemonSliceApi:
         connection_properties: dict[str, Any] | None = None,
         extra_properties: dict[str, Any] | None = None,
         api_url: str | None = None,
+        transport_type: str = "daily",
     ) -> dict:
         """Create a new session with the specified agent_id, agent_image_url, or agent_image.
 
@@ -71,9 +72,13 @@ class LemonSliceApi:
             connection_properties: Additional connection properties to pass to the session.
             extra_properties: Additional properties to pass to the session.
             api_url: LemonSlice API URL override.
+            transport_type: ``"daily"``, where the avatar receives your audio as a track in
+                the Daily room, or ``"websocket-daily"``, where you send it over a
+                WebSocket and the avatar publishes into the given Daily room.
 
         Returns:
-            Dictionary containing session_id, room_url, and control_url.
+            Dictionary containing session_id and control_url, plus room_url for
+            ``"daily"`` or websocket_address for ``"websocket-daily"``.
 
         Raises:
             ValueError: If zero or more than one of agent_id, agent_image_url, or agent_image
@@ -91,7 +96,7 @@ class LemonSliceApi:
             f"Creating LemonSlice session: agent_id={agent_id}, "
             f"agent_image_url={agent_image_url}, agent_image={'set' if agent_image else None}"
         )
-        payload: dict[str, Any] = {"transport_type": "daily"}
+        payload: dict[str, Any] = {"transport_type": transport_type}
         if agent_id is not None:
             payload["agent_id"] = agent_id
         if agent_image_url is not None:
@@ -112,7 +117,8 @@ class LemonSliceApi:
         if daily_token is not None:
             properties_dict["daily_token"] = daily_token
         if properties_dict:
-            payload["properties"] = properties_dict
+            properties_key = "daily_properties" if transport_type == "websocket-daily" else "properties"
+            payload[properties_key] = properties_dict
         if extra_properties:
             payload.update(extra_properties)
 
